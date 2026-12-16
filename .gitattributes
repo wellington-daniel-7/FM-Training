@@ -1,0 +1,4 @@
+# If you commit trained weights, store them with Git LFS (run `git lfs install` once).
+*.pt filter=lfs diff=lfs merge=lfs -text
+*.joblib filter=lfs diff=lfs merge=lfs -text
+*.npz filter=lfs diff=lfs merge=lfs -text

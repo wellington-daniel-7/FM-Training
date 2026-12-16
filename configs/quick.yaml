@@ -1,0 +1,9 @@
+# Small settings for smoke tests and CI. Values here override default.yaml.
+data:
+  source: data/raw
+preprocess:
+  max_events: 32
+pretrain:
+  epochs: 2
+finetune:
+  epochs: 3

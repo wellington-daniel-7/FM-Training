@@ -1,0 +1,16 @@
+# run outputs and local data (artifacts live in S3 / GitHub Releases, not in git)
+artifacts/
+data/
+*.tar.gz
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# secrets
+.env
+.aws/

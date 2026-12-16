@@ -1,0 +1,67 @@
+# PRAGMA pipeline configuration.
+# Any path can be a local folder or an s3:// URI.
+
+run_name: pragma
+seed: 0
+device: auto   # auto | cuda | cuda:1 | cpu
+amp: true      # bf16 mixed precision on CUDA (ignored on CPU)
+
+data:
+  # Root holding the raw tables. Each sub-folder holds .parquet or .csv files.
+  source: s3://YOUR-BUCKET/pragma/raw
+  events_prefix: events      # user_id, event_time, event_type, attributes (JSON) or wide columns
+  profiles_prefix: profiles  # user_id, evaluation_time (optional), attributes, lifelong_* timestamps
+  labels_prefix: labels      # user_id, label   (only for the downstream task)
+
+artifacts:
+  local_dir: artifacts                  # every run writes to artifacts/<run_id>/
+  s3_uri: null                          # e.g. s3://YOUR-BUCKET/pragma/artifacts (uploads the run)
+  keep_epoch_checkpoints: true
+
+publish:                                # push each finished run to a GitHub artifacts repo
+  github_repo: null                     # e.g. https://github.com/ujjwalps/FM-Training-Team3-Wellington.git
+  branch: main
+  include_data: false                   # also push row-level data (encoded.npz, users.jsonl.gz, embeddings.npz)
+  lfs: true                             # store .pt / .npz / .joblib / .png with Git LFS
+
+preprocess:
+  max_events: 64          # keep the most recent N events per user (paper: 6,500)
+  max_event_tokens: 16    # per-event token cap incl. [EVT] (paper: 24)
+  max_profile_tokens: 24  # profile token cap incl. [USR] (paper: 200)
+  n_buckets: 16           # percentile buckets per numerical key
+  text_card_threshold: 100  # string fields with more unique values are treated as text
+  min_word_count: 20      # words seen less often are split into 3-char pieces
+
+split:                    # applied to labelled users
+  val_fraction: 0.15
+  test_fraction: 0.25
+  pretrain_val_fraction: 0.05   # unlabelled users held out to track MLM validation loss
+
+model:
+  d_model: 64
+  d_ffn: 256
+  heads: 4
+  depth_profile: 1
+  depth_event: 2
+  depth_history: 2
+  dropout: 0.1
+
+pretrain:
+  epochs: 6
+  lr: 0.001
+  batch_size: 64
+  events_per_batch: null   # if set, pack batches to this many event slots (overrides batch_size)
+  weight_decay: 0.01
+  mask_token_p: 0.15
+  mask_event_p: 0.10
+  mask_key_p: 0.10
+  unk_p: 0.10
+
+finetune:
+  epochs: 10
+  lr: 0.001
+  batch_size: 64
+  events_per_batch: null
+  lora_rank: 8
+  lora_alpha: 8
+  run_scratch: true       # also train the same model from scratch for comparison
