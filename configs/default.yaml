@@ -5,8 +5,10 @@ run_name: pragma
 seed: 0
 device: auto   # auto | cuda | cuda:1 | cpu
 amp: true      # bf16 mixed precision on CUDA (ignored on CPU)
+attention_backend: auto   # auto: flash-attn varlen kernel when installed (CUDA + bf16), else exact packed fallback
 
 data:
+  format: generic            # generic (events/profiles/labels) | bank10k (the 10k dataset, see configs/gpu.yaml)
   # Root holding the raw tables. Each sub-folder holds .parquet or .csv files.
   source: s3://YOUR-BUCKET/pragma/raw
   events_prefix: events      # user_id, event_time, event_type, attributes (JSON) or wide columns
@@ -29,8 +31,10 @@ preprocess:
   max_event_tokens: 16    # per-event token cap incl. [EVT] (paper: 24)
   max_profile_tokens: 24  # profile token cap incl. [USR] (paper: 200)
   n_buckets: 16           # percentile buckets per numerical key
-  text_card_threshold: 100  # string fields with more unique values are treated as text
-  min_word_count: 20      # words seen less often are split into 3-char pieces
+  text_card_threshold: 100  # string fields with more unique values are free text -> trained BPE
+  bpe_vocab_size: 2000      # size of the BPE vocabulary trained on text values
+  min_word_count: 2         # minimum frequency for a BPE merge
+  text_max_tokens: 8        # cap on BPE pieces per text value
 
 split:                    # applied to labelled users
   val_fraction: 0.15
@@ -52,6 +56,12 @@ pretrain:
   batch_size: 64
   events_per_batch: null   # if set, pack batches to this many event slots (overrides batch_size)
   weight_decay: 0.01
+  warmup_frac: 0.05        # linear warm-up, then cosine decay
+  optimizer:
+    name: muon_adamw       # muon_adamw (paper) | adamw
+    muon_lr: 0.02          # Muon on the Transformer blocks' 2-D weight matrices
+    muon_momentum: 0.95
+    muon_weight_decay: 0.0 # AdamW (lr above) on embeddings, biases, norms, heads
   mask_token_p: 0.15
   mask_event_p: 0.10
   mask_key_p: 0.10

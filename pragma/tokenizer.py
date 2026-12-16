@@ -1,9 +1,15 @@
-"""Key / value / time tokeniser, saved to and loaded from JSON."""
+"""Key / value / time tokeniser, saved to and loaded from JSON.
+
+Numbers -> percentile buckets (+ a zero bucket); low-cardinality strings -> one token each;
+high-cardinality strings (free text) -> sub-word pieces from a BPE model trained on the
+training data's text values (HuggingFace `tokenizers`), as in the paper.
+"""
 
 import json
 from collections import Counter
 
 import numpy as np
+from tokenizers import Tokenizer, models, pre_tokenizers, trainers
 
 SPECIALS = ["[PAD]", "[MASK]", "[UNK]", "[USR]", "[EVT]"]
 PAD, MASK, UNK, USR, EVT = range(5)
@@ -15,12 +21,17 @@ def softlog(t):
 
 
 class Tokeniser:
-    def __init__(self, n_buckets=16, text_card_threshold=100, min_word_count=20):
+    def __init__(self, n_buckets=16, text_card_threshold=100, min_word_count=2,
+                 bpe_vocab_size=2000, text_max_tokens=8):
         self.n_buckets = n_buckets
         self.text_card_threshold = text_card_threshold
-        self.min_word_count = min_word_count
+        self.min_word_count = min_word_count      # min frequency of a BPE merge
+        self.bpe_vocab_size = bpe_vocab_size
+        self.text_max_tokens = text_max_tokens    # cap on sub-word pieces per text value
         self.vocab = {t: i for i, t in enumerate(SPECIALS)}
-        self.kind, self.bounds, self.words = {}, {}, set()
+        self.kind, self.bounds = {}, {}
+        self.bpe = None
+        self._text_cache = {}
 
     # --- fitting -----------------------------------------------------------
     def _add(self, tok):
@@ -42,6 +53,15 @@ class Tokeniser:
                     nums.setdefault(k, []).append(v)
                 else:
                     strs.setdefault(k, Counter())[v] += 1
+        return self.fit_from_stats(nums, strs)
+
+    def fit_from_stats(self, nums, strs, min_cat_count=1):
+        """nums: key -> numeric values (a sample is fine); strs: key -> Counter of string values.
+        Categories seen fewer than `min_cat_count` times map to [UNK]."""
+        nums = {k: list(v) for k, v in nums.items()}
+        text_keys = {k for k, v in strs.items() if len(v) > self.text_card_threshold}
+        strs = {k: (Counter(v) if k in text_keys else Counter({s: c for s, c in v.items() if c >= min_cat_count}))
+                for k, v in strs.items()}
         for k in sorted(set(nums) & set(strs)):  # mixed numbers and strings -> strings
             for v in nums.pop(k):
                 strs[k][str(int(v)) if v.is_integer() else str(v)] += 1
@@ -54,28 +74,44 @@ class Tokeniser:
             self._add(f"N:{k}:zero")
             for b in range(self.n_buckets):
                 self._add(f"N:{k}:b{b}")
-        word_counts = Counter()
+        text_corpus = Counter()
         for k in sorted(strs):
-            if len(strs[k]) > self.text_card_threshold:
+            if k in text_keys:
                 self.kind[k] = "text"
-                for s, c in strs[k].items():
-                    for w in str(s).split():
-                        word_counts[w] += c
+                text_corpus.update({str(s): c for s, c in strs[k].items()})
             else:
                 self.kind[k] = "cat"
                 for s in sorted(map(str, strs[k])):
                     self._add(f"C:{k}:{s}")
-        self.words = {w for w, c in word_counts.items() if c >= self.min_word_count}
-        pieces = sorted({p for w in word_counts for p in self._split_word(w)})
-        for p in pieces:
-            self._add(f"T:{p}")
+        if text_corpus:
+            self._train_bpe(text_corpus)
         for k in sorted(self.kind):
             self._add(f"K:{k}")
         return self
 
+    def _train_bpe(self, corpus):
+        """Train a BPE model on text values (frequent values repeated, capped, to weight them)."""
+        bpe = Tokenizer(models.BPE(unk_token="[UNK]"))
+        bpe.pre_tokenizer = pre_tokenizers.Whitespace()
+        trainer = trainers.BpeTrainer(vocab_size=self.bpe_vocab_size, min_frequency=self.min_word_count,
+                                      special_tokens=["[UNK]"], show_progress=False)
+        bpe.train_from_iterator((s for s, c in corpus.items() for _ in range(min(c, 50))), trainer)
+        self.bpe = bpe
+        for piece in sorted(bpe.get_vocab()):
+            if piece != "[UNK]":
+                self._add(f"T:{piece}")
+
     # --- encoding ----------------------------------------------------------
-    def _split_word(self, w):
-        return [w] if w in self.words else [w[i:i + 3] for i in range(0, len(w), 3)]
+    def text_ids(self, v):
+        """BPE pieces of a text value -> token ids (cached)."""
+        v = str(v)
+        ids = self._text_cache.get(v)
+        if ids is None:
+            pieces = self.bpe.encode(v).tokens if self.bpe is not None else []
+            ids = [self.vocab.get(f"T:{p}", UNK) for p in pieces][: self.text_max_tokens] or [UNK]
+            if len(self._text_cache) < 1_000_000:
+                self._text_cache[v] = ids
+        return ids
 
     def value_ids(self, k, v):
         kind = self.kind.get(k)
@@ -85,8 +121,7 @@ class Tokeniser:
             b = int(np.searchsorted(self.bounds[k], v))
             return [self.vocab[f"N:{k}:b{b}"]]
         if kind == "text":
-            ids = [self.vocab.get(f"T:{p}", UNK) for w in str(v).split() for p in self._split_word(w)]
-            return ids or [UNK]
+            return self.text_ids(v)
         if kind == "cat":
             if isinstance(v, float) and v.is_integer():
                 v = int(v)
@@ -109,8 +144,9 @@ class Tokeniser:
     # --- persistence -------------------------------------------------------
     def to_dict(self):
         return dict(n_buckets=self.n_buckets, text_card_threshold=self.text_card_threshold,
-                    min_word_count=self.min_word_count, vocab=self.vocab, kind=self.kind,
-                    bounds=self.bounds, words=sorted(self.words))
+                    min_word_count=self.min_word_count, bpe_vocab_size=self.bpe_vocab_size,
+                    text_max_tokens=self.text_max_tokens, vocab=self.vocab, kind=self.kind,
+                    bounds=self.bounds, bpe=self.bpe.to_str() if self.bpe is not None else None)
 
     def save(self, path):
         with open(path, "w") as f:
@@ -120,6 +156,8 @@ class Tokeniser:
     def load(cls, path):
         with open(path) as f:
             d = json.load(f)
-        tok = cls(d["n_buckets"], d["text_card_threshold"], d["min_word_count"])
-        tok.vocab, tok.kind, tok.bounds, tok.words = d["vocab"], d["kind"], d["bounds"], set(d["words"])
+        tok = cls(d["n_buckets"], d["text_card_threshold"], d["min_word_count"],
+                  d.get("bpe_vocab_size", 2000), d.get("text_max_tokens", 8))
+        tok.vocab, tok.kind, tok.bounds = d["vocab"], d["kind"], d["bounds"]
+        tok.bpe = Tokenizer.from_str(d["bpe"]) if d.get("bpe") else None
         return tok

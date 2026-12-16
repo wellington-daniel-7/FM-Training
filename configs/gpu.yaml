@@ -1,23 +1,54 @@
-# GPU VM training. Model sizes follow PRAGMA-S from the paper (Table 1, ~10M parameters):
-# d_model 192, d_ffn 768, 3 heads, depths 1 (profile) / 5 (event) / 2 (history).
-# About 4M parameters plus 192 x vocab for embeddings, so ~10M with a ~28k vocab as in the paper.
-# Overrides default.yaml. Set data.source and publish.github_repo on the command line or here.
+# Training config for the GPU VM: the 10k bank dataset, paper settings. This is the file to use:
+#   python -m pragma.pipeline --config configs/gpu.yaml
+#
+# Paper settings used here:
+#   * PRAGMA-S sizes (Table 1): d_model 192, d_ffn 768, 3 heads, depths 1 / 5 / 2
+#   * varlen packed attention: tokens of all events in a batch go into one flat buffer and
+#     attend only within their event (flash-attn varlen kernel when installed, exact fallback otherwise)
+#   * dynamic batching with a fixed event budget per batch
+#   * trained BPE for free-text fields
+#   * Muon (Transformer weight matrices) + AdamW (everything else), bf16 mixed precision
 device: auto
 amp: true
+attention_backend: auto
 
 data:
-  source: s3://YOUR-BUCKET/pragma/raw
+  format: bank10k
+  # S3 prefix or local folder containing 10k_data/ (or the table folders directly)
+  source: "s3://ld-paypalb1-data-448049797912/Learning and Development/Batches/batch3_data_10k"
+
+bank10k:
+  task: collections          # collections | fraud | delinquency30
+  horizon_days: 180          # label = outcome within this many days after each evaluation date
+  eval_dates: ["2026-07-01", "2027-01-01", "2027-07-01", "2028-01-01"]
+  test_fraction: 0.2         # split by customer (hash of customer_id)
+  val_fraction: 0.1
+  min_cat_count: 5           # rarer categories become [UNK]
+  max_pretrain_val_records: 3000
+  source_caps:               # most recent events kept per source, before the overall max_events cut
+    txn: 160
+    interaction: 96
+    session: 24
+    product_event: 24
+    product_snapshot: 24
+    customer_snapshot: 6
+    collections_case: 4
+    collections_snapshot: 8
+    fraud_alert: 4
+    fraud_snapshot: 8
 
 publish:
   github_repo: https://github.com/ujjwalps/FM-Training-Team3-Wellington.git
   include_data: false
 
 preprocess:
-  max_events: 512          # paper: 6,500; raise if your GPU memory allows
-  max_event_tokens: 24     # paper value
-  max_profile_tokens: 200  # paper value
+  max_events: 256            # events per record (paper: 6,500 on far longer histories)
+  max_event_tokens: 32       # transactions carry ~28 fields
+  max_profile_tokens: 64
+  text_card_threshold: 100   # string columns with more distinct values are free text -> trained BPE
+  bpe_vocab_size: 2000
 
-model:
+model:                       # PRAGMA-S
   d_model: 192
   d_ffn: 768
   heads: 3
@@ -28,10 +59,19 @@ model:
 
 pretrain:
   epochs: 20
-  lr: 0.0005
-  events_per_batch: 16384  # about 16k events x 24 tokens per batch; lower it if you hit OOM
+  lr: 0.0005                 # AdamW part
+  events_per_batch: 16384    # dynamic batching budget; lower it if the GPU runs out of memory
+  warmup_frac: 0.05
+  optimizer:
+    name: muon_adamw
+    muon_lr: 0.02
+    muon_momentum: 0.95
+    muon_weight_decay: 0.0
 
 finetune:
   epochs: 15
-  lr: 0.0005
+  lr: 0.0005                 # LoRA adapters + head with AdamW (from-scratch baseline uses Muon + AdamW)
   events_per_batch: 16384
+  lora_rank: 8
+  lora_alpha: 8
+  run_scratch: true

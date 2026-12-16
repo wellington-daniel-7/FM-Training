@@ -30,7 +30,8 @@ from . import __version__, storage
 from .baseline import fit_feature_space, handcrafted_features, linear_probe, scores
 from .data import build_users, load_raw
 from .dataset import collate, encode_users, load_arrays, make_batches, save_arrays
-from .model import Classifier, Pragma, add_lora, load_pretrained, save_checkpoint
+from .model import (Classifier, Pragma, add_lora, attention_backend_in_use, load_pretrained,
+                    save_checkpoint, set_attention_backend)
 from .plots import plot_finetune, plot_pretrain, plot_roc_pr
 from .publish import publish
 from .tokenizer import Tokeniser
@@ -112,6 +113,9 @@ def set_device(cfg, log):
 # ----------------------------------------------------------------------------
 def stage_preprocess(run):
     cfg, pc, sc = run.cfg, run.cfg["preprocess"], run.cfg["split"]
+    if cfg["data"].get("format", "generic") == "bank10k":
+        from .sources import bank10k
+        return bank10k.preprocess(run)
     run.log(f"Reading raw tables from {cfg['data']['source']}")
     ev, pr, lb = load_raw(cfg)
     run.log(f"  events {len(ev):,} rows | profiles {0 if pr is None else len(pr):,} | "
@@ -132,7 +136,8 @@ def stage_preprocess(run):
                   task_train=task_train, task_val=task_val, task_test=task_test)
     splits = {k: sorted(int(i) for i in v) for k, v in splits.items()}
 
-    tok = Tokeniser(pc["n_buckets"], pc["text_card_threshold"], pc["min_word_count"])
+    tok = Tokeniser(pc["n_buckets"], pc["text_card_threshold"], pc["min_word_count"],
+                    pc.get("bpe_vocab_size", 2000), pc.get("text_max_tokens", 8))
     tok.fit([users[i] for i in splits["pretrain_train"]])
     run.log(f"  tokeniser: vocab {len(tok.vocab):,}, field kinds {tok.kind}")
     arrays = encode_users(users, tok, pc)
@@ -196,7 +201,6 @@ def stage_finetune(run):
     cfg, fc = run.cfg, run.cfg["finetune"]
     d, user_ids = load_arrays(run.path("data", "encoded.npz"))
     splits = json.loads(run.path("data", "splits.json").read_text())
-    users = load_users(run.path("data", "users.jsonl.gz"))
     tr, va, te = (np.array(splits[k]) for k in ("task_train", "task_val", "task_test"))
     if len(tr) == 0 or len(te) == 0:
         run.log("No labelled users: skipping fine-tuning.")
@@ -206,16 +210,21 @@ def stage_finetune(run):
     run.log("Downstream task")
 
     # 1. hand-crafted baseline
-    space = fit_feature_space([users[i] for i in tr])
-    X = handcrafted_features(users, space)
     trva = np.concatenate([tr, va])
+    if run.path("data", "baseline_features.npz").exists():  # built during preprocessing
+        z = np.load(run.path("data", "baseline_features.npz"))
+        X, space = z["X"], {"columns": z["columns"].tolist()}
+    else:
+        users = load_users(run.path("data", "users.jsonl.gz"))
+        space = fit_feature_space([users[i] for i in tr])
+        X = handcrafted_features(users, space)
     preds["hand-crafted baseline"], base_model = linear_probe(X[trva], y[trva], X[te])
     joblib.dump({"feature_space": space, "scaler_and_model": base_model},
                 run.path("models", "baseline_logreg.joblib"))
 
     # 2. linear probe on frozen PRAGMA embeddings
     backbone = load_pretrained(run.path("models", "pretrained.pt"), device())
-    emb = _embeddings(backbone, d, np.arange(len(users)))
+    emb = _embeddings(backbone, d, np.arange(len(user_ids)))
     np.savez_compressed(run.path("data", "embeddings.npz"), user_id=np.array(user_ids), embedding=emb)
     preds["PRAGMA linear probe"], probe = linear_probe(emb[trva], y[trva], emb[te])
     joblib.dump(probe, run.path("models", "probe_logreg.joblib"))
@@ -237,7 +246,8 @@ def stage_finetune(run):
     if fc["run_scratch"]:
         torch.manual_seed(cfg["seed"])
         scratch = Classifier(Pragma(backbone.vocab_size, cfg["model"])).to(device())
-        hists["scratch"], info = finetune(scratch, d, tr, va, cfg, device(), run.log, "scratch")
+        hists["scratch"], info = finetune(scratch, d, tr, va, cfg, device(), run.log, "scratch",
+                                          optimizer=cfg["pretrain"].get("optimizer"))
         preds["same model from scratch"] = predict(scratch, d, te, device())
         torch.save({"state_dict": scratch.state_dict(), "vocab_size": backbone.vocab_size,
                     "model_cfg": backbone.mcfg, **info}, run.path("models", "scratch_classifier.pt"))
@@ -313,6 +323,8 @@ def main(argv=None):
     (run.path("config.yaml")).write_text(yaml.safe_dump(cfg, sort_keys=False))
     run.log(f"Run {run.id}: stages {stages}")
     set_device(cfg, run.log)
+    set_attention_backend(cfg.get("attention_backend", "auto"))
+    run.log(f"Attention: {attention_backend_in_use(device(), cfg.get('amp', True))}")
     t0 = time.time()
     for s in stages:
         globals()[f"stage_{s}"](run)

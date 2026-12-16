@@ -3,7 +3,7 @@
 #   -> artifacts in artifacts/<run_id>/ (+ S3 if ARTIFACTS_S3 is set)
 #   -> pushed to the GitHub artifacts repo.
 #
-#   RAW=s3://my-bucket/pragma/raw ARTIFACTS_S3=s3://my-bucket/pragma/artifacts \
+#   RAW="s3://bucket/path with spaces/batch3_data_10k" ARTIFACTS_S3=s3://my-bucket/pragma/artifacts \
 #     bash scripts/train_on_vm.sh [extra --set overrides]
 #
 # Run it inside tmux so it survives SSH disconnects:   tmux new -s train

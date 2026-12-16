@@ -7,7 +7,7 @@ Layout in the artifacts repo:
     README.md                 table of all runs with their test metrics (regenerated)
     runs/<run_id>/            config, manifest, logs, models, metrics, plots, predictions,
                               data/{tokenizer,splits,stats}.json
-                              (+ data/*.npz / *.jsonl.gz only with --include-data)
+                              (+ the rest of data/ only with --include-data)
 
 Authentication uses the machine's own git credentials (SSH key, `gh auth login`, or a
 credential helper). With an https URL, GITHUB_TOKEN in the environment is used if set.
@@ -23,7 +23,7 @@ from pathlib import Path
 
 LFS_PATTERNS = ["*.pt", "*.joblib", "*.npz", "*.gz", "*.png", "*.parquet"]
 # Row-level transformed data: kept out of GitHub unless asked for (size and privacy).
-DATA_FILES = {"data/encoded.npz", "data/users.jsonl.gz", "data/embeddings.npz"}
+DATA_KEEP = {"data/tokenizer.json", "data/splits.json", "data/stats.json"}
 GITHUB_FILE_LIMIT = 100 * 1024 * 1024  # GitHub rejects plain files over 100 MB
 
 
@@ -128,7 +128,7 @@ def publish(run_dir, repo, branch="main", include_data=False, workdir=None, use_
             if not f.is_file():
                 continue
             rel = f.relative_to(run_dir).as_posix()
-            if rel in DATA_FILES and not include_data:
+            if rel.startswith("data/") and rel not in DATA_KEEP and not include_data:
                 skipped.append(rel)
                 continue
             if not use_lfs and f.stat().st_size > GITHUB_FILE_LIMIT:
@@ -153,7 +153,7 @@ def publish(run_dir, repo, branch="main", include_data=False, workdir=None, use_
         log(f"Pushing {copied} files ({total / 1e6:.1f} MB) as {sha} to {repo} [{branch}]")
         _git(["push", "-u", env_url, f"HEAD:{branch}"], repo_dir)
         if skipped:
-            log(f"Not pushed (row-level data, use --include-data to add): {', '.join(skipped)}")
+            log(f"Not pushed (row-level data, {len(skipped)} files; use --include-data to add)")
         return sha
     finally:
         if tmp:

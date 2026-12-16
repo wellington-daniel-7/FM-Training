@@ -9,6 +9,8 @@ from sklearn.preprocessing import StandardScaler
 
 
 def scores(y, p):
+    if len(np.unique(y)) < 2:  # metrics undefined with a single class
+        return {"roc_auc": float("nan"), "pr_auc": float("nan")}
     return {"roc_auc": float(roc_auc_score(y, p)), "pr_auc": float(average_precision_score(y, p))}
 
 

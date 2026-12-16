@@ -9,20 +9,77 @@ import torch.nn.functional as F
 from .tokenizer import PAD
 
 
+# ----------------------------------------------------------------------------
+# varlen (packed) attention
+# ----------------------------------------------------------------------------
+try:  # FlashAttention-2 varlen kernel (CUDA, fp16/bf16)
+    from flash_attn import flash_attn_varlen_func
+except Exception:  # not installed / no CUDA build
+    flash_attn_varlen_func = None
+
+_BACKEND = {"name": "auto"}
+
+
+def set_attention_backend(name):
+    """'auto' (flash-attn varlen when possible, else exact PyTorch fallback), 'flash', or 'sdpa'."""
+    if name not in ("auto", "flash", "sdpa"):
+        raise ValueError("attention_backend must be auto | flash | sdpa")
+    if name == "flash" and flash_attn_varlen_func is None:
+        raise RuntimeError("attention_backend=flash but the flash-attn package is not installed")
+    _BACKEND["name"] = name
+
+
+def attention_backend_in_use(device, amp):
+    if _BACKEND["name"] == "sdpa" or flash_attn_varlen_func is None:
+        return "sdpa (packed, exact fallback)"
+    if str(device).startswith("cuda") and amp:
+        return "flash-attn varlen"
+    return "sdpa (packed, exact fallback: flash-attn needs CUDA + bf16)"
+
+
+def varlen_attention(q, k, v, cu, max_len, dropout_p=0.0):
+    """Self-attention within each segment of a packed sequence; segments never attend to each other.
+    q, k, v: [N, H, Dh] (all segments' tokens back to back); cu: int32 [S+1] segment offsets."""
+    if (_BACKEND["name"] != "sdpa" and flash_attn_varlen_func is not None and q.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16)):
+        return flash_attn_varlen_func(q, k, v, cu, cu, max_len, max_len, dropout_p=dropout_p, causal=False)
+    # exact fallback: scatter segments into [S, max_len], masked SDPA, gather back
+    N, H, Dh = q.shape
+    S = cu.numel() - 1
+    lengths = (cu[1:] - cu[:-1]).long()
+    seg = torch.repeat_interleave(torch.arange(S, device=q.device), lengths)
+    pos = torch.arange(N, device=q.device) - cu[:-1].long()[seg]
+
+    def pad(t):
+        out = t.new_zeros(S, max_len, H, Dh)
+        out[seg, pos] = t
+        return out.transpose(1, 2)
+
+    mask = torch.arange(max_len, device=q.device)[None] < lengths[:, None]
+    o = F.scaled_dot_product_attention(pad(q), pad(k), pad(v), attn_mask=mask[:, None, None, :],
+                                       dropout_p=dropout_p)
+    return o.transpose(1, 2)[seg, pos]
+
+
+def pack_lengths(lengths):
+    """Lengths [S] -> (cu int32 [S+1], max_len int)."""
+    cu = F.pad(torch.cumsum(lengths, 0), (1, 0)).to(torch.int32)
+    return cu, int(lengths.max().item()) if lengths.numel() else 0
+
+
 def apply_rope(x, pos):
-    """Rotary embedding with continuous (time-valued) positions.
-    x: [B, H, L, Dh], pos: [B, L]."""
+    """Rotary embedding with continuous (time-valued) positions. x: [N, H, Dh], pos: [N]."""
     half = x.shape[-1] // 2
     # angles in float32: in bf16, time positions up to ~100 would be rounded badly
     freqs = 1.0 / (10000 ** (torch.arange(half, device=x.device, dtype=torch.float32) / half))
-    ang = pos[:, None, :, None].float() * freqs
+    ang = pos.float()[:, None, None] * freqs
     cos, sin = ang.cos(), ang.sin()
     x1, x2 = x[..., :half].float(), x[..., half:].float()
     return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).to(x.dtype)
 
 
 class Block(nn.Module):
-    """Pre-norm bidirectional Transformer block with optional RoPE."""
+    """Pre-norm bidirectional Transformer block over a packed (varlen) token buffer."""
 
     def __init__(self, d, h, ffn, p):
         super().__init__()
@@ -32,14 +89,13 @@ class Block(nn.Module):
         self.fc1, self.fc2 = nn.Linear(d, ffn), nn.Linear(ffn, d)
         self.drop = nn.Dropout(p)
 
-    def forward(self, x, pad, pos=None):
-        B, L, D = x.shape
-        q, k, v = self.qkv(self.ln1(x)).view(B, L, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
+    def forward(self, x, cu, max_len, pos=None):
+        N, D = x.shape
+        q, k, v = self.qkv(self.ln1(x)).view(N, 3, self.h, D // self.h).unbind(1)
         if pos is not None:
             q, k = apply_rope(q, pos), apply_rope(k, pos)
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=~pad[:, None, None, :],
-                                           dropout_p=self.p if self.training else 0.0)
-        x = x + self.drop(self.out(a.transpose(1, 2).reshape(B, L, D)))
+        a = varlen_attention(q, k, v, cu, max_len, self.p if self.training else 0.0)
+        x = x + self.drop(self.out(a.reshape(N, D)))
         return x + self.drop(self.fc2(F.gelu(self.fc1(self.ln2(x)))))
 
 
@@ -50,9 +106,9 @@ class Encoder(nn.Module):
                                     for _ in range(depth))
         self.ln = nn.LayerNorm(m["d_model"])
 
-    def forward(self, x, pad, pos=None):
+    def forward(self, x, cu, max_len, pos=None):
         for blk in self.blocks:
-            x = blk(x, pad, pos)
+            x = blk(x, cu, max_len, pos)
         return self.ln(x)
 
 
@@ -84,24 +140,42 @@ class Pragma(nn.Module):
         return self.E(k) + self.E(v) + self.posemb[p]  # PosEmb + E(k) + E(v)
 
     def forward(self, b, ev_v=None):
+        """Returns (zh [B, 1+E, d] padded history outputs, ze_tok [N_tok, d] packed event tokens,
+        cu_e event offsets into ze_tok). Profile, event and history encoders all run on packed,
+        padding-free token buffers."""
         ev_v = b["ev_v"] if ev_v is None else ev_v
         B, E, T = b["ev_k"].shape
-        # Profile State Encoder -> [USR] (RoPE over time since life-long events)
-        za = self.profile_enc(self.embed(b["pr_k"], b["pr_v"], b["pr_p"]),
-                              b["pr_k"] == PAD, b["pr_t"])[:, 0]
-        # Event Encoder: only real events, each on its own
+        dev = b["ev_k"].device
+        # Profile State Encoder -> [USR]  (RoPE over time since life-long events)
+        pv = b["pr_k"] != PAD                      # tokens are left-aligned within a row
+        cu_a, ml_a = pack_lengths(pv.sum(1))
+        xa = self.embed(b["pr_k"][pv], b["pr_v"][pv], b["pr_p"][pv])
+        za = self.profile_enc(xa, cu_a, ml_a, b["pr_t"][pv])[cu_a[:-1].long()]
+        # Event Encoder: every real event is a segment of the packed buffer
         m = b["ev_mask"]
-        fk = b["ev_k"][m]
-        ze_tok = self.event_enc(self.embed(fk, ev_v[m], b["ev_p"][m]), fk == PAD)
-        cal = b["ev_cal"][m] / torch.tensor([24.0, 7.0, 31.0], device=fk.device) * 2 * math.pi
-        ze = ze_tok[:, 0] + self.cal_mlp(torch.cat([cal.sin(), cal.cos()], -1))
-        Z = ze.new_zeros(B, E, ze.shape[-1])
-        Z[m] = ze
-        # History Encoder over [USR, EVT_1..EVT_n] (RoPE over log-time to last event)
-        z = torch.cat([za[:, None], Z], 1)
-        pad = torch.cat([m.new_zeros(B, 1), ~m], 1)
-        t = torch.cat([b["ev_t"].new_zeros(B, 1), b["ev_t"]], 1)
-        return self.history_enc(z, pad, t), ze_tok
+        fk = b["ev_k"][m]                          # [M, T]
+        tv = fk != PAD
+        cu_e, ml_e = pack_lengths(tv.sum(1))
+        xe = self.embed(fk[tv], ev_v[m][tv], b["ev_p"][m][tv])
+        ze_tok = self.event_enc(xe, cu_e, ml_e)
+        cal = b["ev_cal"][m] / torch.tensor([24.0, 7.0, 31.0], device=dev) * 2 * math.pi
+        ze = ze_tok[cu_e[:-1].long()] + self.cal_mlp(torch.cat([cal.sin(), cal.cos()], -1))
+        # History Encoder over [USR, EVT_1..EVT_n] per record, packed  (RoPE over log-time to last event)
+        n_ev = m.sum(1)
+        cu_h, ml_h = pack_lengths(n_ev + 1)
+        bi, ei = m.nonzero(as_tuple=True)
+        start = cu_h[:-1].long()
+        idx_e = start[bi] + 1 + ei
+        z = ze.new_zeros(int(cu_h[-1].item()), ze.shape[-1])
+        z[start] = za.to(z.dtype)
+        z[idx_e] = ze
+        t = z.new_zeros(z.shape[0], dtype=torch.float32)
+        t[idx_e] = b["ev_t"][m].float()
+        zh_p = self.history_enc(z, cu_h, ml_h, t)
+        zh = zh_p.new_zeros(B, E + 1, zh_p.shape[-1])
+        zh[:, 0] = zh_p[start]
+        zh[bi, 1 + ei] = zh_p[idx_e]
+        return zh, (ze_tok, cu_e)
 
     @staticmethod
     def record_embedding(zh, n_ev):
@@ -109,9 +183,12 @@ class Pragma(nn.Module):
         last = zh[torch.arange(zh.shape[0], device=zh.device), n_ev]
         return torch.cat([zh[:, 0], last], -1)
 
-    def mlm_logits(self, zh, ze_tok, b, fm, ft):
+    def mlm_logits(self, zh, ze, b, fm, ft):
+        """fm: index of the (real) event, ft: token position within it, for each masked token.
+        Head input: [token's Event Encoder output, its event's History output, the record's USR]."""
+        ze_tok, cu_e = ze
         bi, ei = b["ev_mask"].nonzero(as_tuple=True)
-        h = torch.cat([ze_tok[fm, ft], zh[bi[fm], 1 + ei[fm]], zh[bi[fm], 0]], -1)
+        h = torch.cat([ze_tok[cu_e[:-1].long()[fm] + ft], zh[bi[fm], 1 + ei[fm]], zh[bi[fm], 0]], -1)
         return self.mlm_proj(h) @ self.E.weight.T  # tied to the embedding table
 
 
